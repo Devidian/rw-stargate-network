@@ -11,7 +11,7 @@ only to clients seen on `172.20.0.0/16`. If neither yields a public IPv4, the
 plugin asks the admin to enter a reachable host manually. The resolved address
 is routing information, not proof that the game port is reachable.
 
-Each server identifies itself by a stable UUID derived from its configured `relay.advertisedHost`, game port, and world name; the game API server UID was not ready at plugin startup. `initNetwork` computes a deterministic 24-character SHA-256 prefix from five world settings, the sorted plugin name/version list, and sorted `forbiddenActions` boolean flags. An optional `networkCode.override` groups servers manually. The returned `networkCode.trusted` is recorded by the plugin. Servers may connect without an IP allowlist and join the network selected by the computed or overridden code. This code is routing metadata, **not authentication**. A client can forge a server ID, network code, gate or player event; public relay access does not establish trust in a peer. Server identity and abuse protection remain future work.
+Each server identifies itself by a stable UUID derived from its configured `relay.advertisedHost`, game port, and world name. `initNetwork` computes a deterministic 24-character SHA-256 prefix from five world settings, the sorted plugin name/version list, and sorted `forbiddenActions` boolean flags. An optional `networkCode.override` groups servers manually. The returned `networkCode.trusted` is recorded by the plugin. The computed or overridden code selects a routing group. The optional [server credential configuration](#server-credentials-and-entry-gates) authenticates enrolled IDs and limits password sharing. Unenrolled servers retain legacy, unauthenticated registration.
 
 Protocol v1 uses JSON envelopes: `{ "v": 1, "type": "...", "requestId": "...", "networkCode": "...", "payload": {} }`. `initNetwork` omits `networkCode`; subsequent client events include the relay-returned code. Replies carry the same `requestId`, except `dialIn`, which uses a relay-generated `dialId`. Commands: `initNetwork` → `networkReady`; `registerGate` → `gateRegistered`; `unregisterGate` → `gateUnregistered`; `getAddressList` → `addressList`; `dialGate` → `dialFail` or a `dialIn` to the target; target `gateBlocked` or `gateFree` → origin response. Phase 3A adds `updatePlayer` → `playerUpdated` and `playerTrust` → `playerTrust`. Player records contain UID, name, world play time, permission group, server ID, and update time; they do not transfer player data or assign a trust score. The target has ten seconds to answer a dial. The relay sends WebSocket ping frames every 30 seconds to keep idle proxy connections alive. Gates are visible only while their owner server is connected. Server, gate, and player-observation data survive relay restarts in MongoDB; online state is reset on startup.
 
@@ -27,11 +27,11 @@ player commands use only discovered addresses.
 
 On a server network-code change, the relay moves only that server's gate records and their address-book entries to the new code. Entries belonging to other servers remain under the old code. The operation is retryable after an interruption; it checks destination-address collisions before moving records.
 
-Run `yarn install && yarn test`, then set `MONGODB_URI` and `yarn start`. `docker-compose.example.yml` illustrates an isolated MongoDB and a loopback-only port for a TLS proxy. `examples/nginx-ws.conf` shows the public WebSocket location and the required proxy-owned `X-Real-IP` header. Expose only `/ws` through TLS. The endpoint may accept arbitrary server IPs, but the experimental protocol must not be presented as an authenticated or trusted transfer service.
+Run `yarn install && yarn test`, then set `MONGODB_URI` and `yarn start`. `docker-compose.example.yml` illustrates an isolated MongoDB and a loopback-only port for a TLS proxy. `examples/nginx-ws.conf` shows the public WebSocket location and the required proxy-owned `X-Real-IP` header. Expose only `/ws` through TLS. Limit credential sharing to enrolled servers whose operators are trusted.
 
 Phase 3B uses `transferStart`, target `transferAccepted`, source `transferReleased`, target `transferClaim`, and `transferDone`. Persisted states are `PENDING → ACCEPTED → RELEASED → CLAIMED → DONE`; only the first three states may become `ABORTED`. A unique partial index prevents multiple active transfers for the same network/player. The relay accepts a transfer only through an unexpired dial window. Its one-minute transfer deadline can abort unclaimed transfers; a claimed transfer remains blocked until target completion. `transferStatus` and reconnect replay reconcile durable state. Terminal records retain metadata while their binary payload is removed. Messages are bounded at 1 MiB and inventory/clothes base64 fields at 650,000 characters each.
 
-With a test MongoDB reachable through `MONGODB_URI`, run `node scripts/transfer-smoke.js`. It creates a unique temporary database, starts and force-restarts a child relay, validates transfer ownership, release/claim, abort, expiry, return direction and idempotent completion, and drops only that test database afterward.
+With a test MongoDB reachable through `MONGODB_URI`, run `node scripts/transfer-smoke.js`. It creates a unique temporary database, starts and force-restarts a child relay, validates transfer recovery, enrolls isolated test identities, checks credential and Entry Gate behavior, and drops only that test database afterward.
 
 ## Player erasure
 
@@ -41,7 +41,7 @@ An erasure request is signed and scoped to the registered server and network. Th
 
 ## Docker release
 
-Use `devidian/rw-stargate-network:0.5.1` with the example Compose file. Copy the example to your own deployment directory and run `docker compose -f docker-compose.example.yml up -d`. Keep MongoDB on the private Compose network and persist its volume. An existing MongoDB can also be used through `MONGODB_URI` and a dedicated `MONGODB_DATABASE`; a second MongoDB container is unnecessary. Installing this image alone does not configure a public proxy.
+Use `devidian/rw-stargate-network:0.6.0` with the example Compose file. Copy the example to your own deployment directory and run `docker compose -f docker-compose.example.yml up -d`. Keep MongoDB on the private Compose network and persist its volume. An existing MongoDB can also be used through `MONGODB_URI` and a dedicated `MONGODB_DATABASE`; a second MongoDB container is unnecessary. Installing this image alone does not configure a public proxy.
 
 Back up MongoDB and every participating plugin/player database before upgrades. Stop new travel and resolve active transfers before rollback. Upgrade the relay before OZ Stargate 0.6.0; do not downgrade one side while transfers are in flight. Protocol v1 remains in use. The relay adds optional gate address and alias fields and unique indexes; existing gate and transfer records remain readable.
 
@@ -52,3 +52,58 @@ See [dialing design and validation](docs/active/phase-5-dialing.md). The relay o
 An open wormhole supports further trips until its original expiry or disconnect. Starting or declining one transfer does not consume that gate window. The unique active-transfer guard still allows only one outstanding trip per network/player; retries do not extend the wormhole lifetime.
 
 Dial progress includes optional `stepMs` for cosmetic client synchronization; older clients ignore it. Default seven-step duration is nominally 49 seconds, allowing the DHD, ring and chevron reference clips to play in sequence.
+
+## Server credentials and Entry Gates
+
+The optional `STARGATE_SERVER_KEYS_JSON` maps each participating server UUID to a
+unique 64-character lowercase hexadecimal random key. IDs in this map require
+an HMAC challenge proof on every `initNetwork`. Provision the corresponding key
+privately to that server via `STARGATE_SERVER_KEY`. A stolen key permits impersonation. Unconfigured IDs
+retain legacy unauthenticated access and must not be trusted for credential
+sharing. Use WSS with certificate validation and keep relay ingress private to
+trusted infrastructure. The network code alone does not authenticate anyone.
+Keep these keys separate from player-erasure keys.
+
+`STARGATE_CREDENTIAL_KEY` is a distinct random 64-character lowercase hex key
+for AES-256-GCM encryption of server passwords in MongoDB. Protect and back up
+this key separately from the database. Losing or changing it makes stored
+credentials unreadable until each server synchronizes its password again.
+Empty password synchronization removes the encrypted field. Passwords are only
+returned to an authenticated source for its unexpired ACCEPTED transfer and
+never included in registry, discovery, ordinary status or transfer payloads.
+A participating source operator can recover a destination password during an
+authorized transfer and must therefore be trusted by the destination operator.
+If a protected target or secure endpoint cannot be verified, travel is rejected.
+
+Each server record has an optional `entryGateId`. `setEntryGate` accepts only
+an owned registered gate or null. `getEntryGates` returns current network entry
+gates independent of discovery. `entryGatesChanged` invalidates cached lists.
+Deleting the selected gate clears the server pointer. The plugin chooses and
+synchronizes any default gate. Entry visibility does not alter discovery data.
+
+## Automatic compatibility profile V2
+
+V2 clients request `getNetworkCompatibility` before initialization and require
+version 2 in `networkCompatibility.versions`. `initNetwork` then sends
+`automaticNetworkVersion: 2` and a strict `compatibilityProfile`. The profile
+contains `version: 2`, `gameMode` (`survival` or `creative`), boolean
+`restrictGameModeChange`, boolean `blueprintsRequireResources`,
+`oreAvailability` (`off`, `low`, `default`, `high`, `very_high`), and boolean
+`craftingProgression`. The SHA-256 input consists of the literal
+`oz-stargate-compat/v2`, followed by those fields except `version` in the same
+order, newline-separated and without a trailing newline. The routing code is
+`v2:` followed by the first 32 lowercase hexadecimal characters of the digest.
+Existing manual codes use their previous grammar and do not occupy that prefix.
+
+A client moving an existing V2 membership sends `compatibilityProtocol: 2`.
+Older clients cannot silently move a V2 server back to the legacy network.
+An unresolved active relay transfer blocks membership changes at either end.
+During local custody reconciliation, `custodyNetworkCode` pins initialization
+to the existing recorded network and requires an exact match. A server-side
+migration journal allows an interrupted move to resume before the relay accepts
+connections. Moving a gate preserves its discovered address-book entries and
+changes its network as one recoverable operation. Resolve any reported address
+collision before restarting an interrupted migration. Back up MongoDB and both
+server databases before changing network profiles. Keep compatible current
+plugin and relay versions running during a rollback until outstanding transfers
+and any journaled migration have completed.

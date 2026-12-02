@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { canonicalCode, parseMessage } from './protocol.js';
+import { canonicalCode, canonicalCodeV2, parseMessage } from './protocol.js';
 import { observedGameHost } from './observed-host.js';
 
 const world = {
@@ -24,3 +24,10 @@ assert.equal(observedGameHost('172.20.0.5', undefined), null);
 assert.equal(observedGameHost('172.20.0.5', '172.20.0.1'), null);
 assert.equal(observedGameHost('10.0.0.5', '82.165.51.138'), null);
 console.log('Stargate protocol smoke passed');
+
+const compatibility = { version: 2, gameMode: 'survival', restrictGameModeChange: true,
+  blueprintsRequireResources: true, oreAvailability: 'default', craftingProgression: true };
+assert.equal(canonicalCodeV2(compatibility), 'v2:b1708d59912005de15d6229c28245a85');
+assert.notEqual(canonicalCodeV2({ ...compatibility, gameMode: 'creative' }), canonicalCodeV2(compatibility));
+assert.throws(() => canonicalCodeV2({ ...compatibility, craftingProgression: 'true' }), /invalid_compatibility_profile/);
+assert.throws(() => canonicalCodeV2({ ...compatibility, extra: true }), /invalid_compatibility_profile/);

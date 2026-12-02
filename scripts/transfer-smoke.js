@@ -1,6 +1,6 @@
 // Isolated integration test: starts/restarts a relay process and removes only its unique test database.
 const assert = require('node:assert/strict');
-const { randomUUID } = require('node:crypto');
+const { createHmac, randomBytes, randomUUID } = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { MongoClient } = require('mongodb');
 const WebSocket = require('ws');
@@ -11,12 +11,16 @@ const port = 47017;
 const profile = { World_GameMode: 'Survival', World_OreAmount: 'Normal', Settings_BlueprintsRequireResources: 'True',
   Settings_GameMode: 'Survival', Settings_OreSmeltingDurationFactor: '1' };
 const data = { inventory: 'AQID', clothes: 'BAUG', health: 90, hunger: 80, thirst: 70, stamina: 60 };
+const secureSourceId = randomUUID(), secureTargetId = randomUUID();
+const serverKeys = { [secureSourceId]: randomBytes(32).toString('hex'), [secureTargetId]: randomBytes(32).toString('hex') };
+const credentialKey = randomBytes(32).toString('hex');
 let relay;
 let clients = [];
 
 function startRelay() {
   return new Promise((resolve, reject) => {
-    relay = spawn(process.execPath, ['dist/main.js'], { env: { ...process.env, PORT: String(port), DIAL_STEP_MS: "10", GATE_OPEN_MS: "1000", MONGODB_DATABASE: databaseName },
+    relay = spawn(process.execPath, ['dist/main.js'], { env: { ...process.env, PORT: String(port), DIAL_STEP_MS: "10", GATE_OPEN_MS: "1000", MONGODB_DATABASE: databaseName,
+      STARGATE_SERVER_KEYS_JSON: JSON.stringify(serverKeys), STARGATE_CREDENTIAL_KEY: credentialKey },
       stdio: ['ignore', 'pipe', 'pipe'] });
     const timeout = setTimeout(() => reject(new Error('relay startup timeout')), 10000);
     relay.once('exit', code => { clearTimeout(timeout); if (code) reject(new Error(`relay exited ${code}`)); });
@@ -31,7 +35,7 @@ async function stopRelay() {
   if (relay && relay.exitCode === null) await new Promise(resolve => { relay.once('exit', resolve); relay.kill('SIGKILL'); });
 }
 
-async function connect(serverId, override = 'transfer-smoke', travelEnabled = true) {
+async function connect(serverId, override = 'transfer-smoke', travelEnabled = true, options = {}) {
   const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`);
   const queue = [], waiters = [];
   socket.on('message', raw => {
@@ -56,9 +60,22 @@ async function connect(serverId, override = 'transfer-smoke', travelEnabled = tr
     const id = randomUUID(); this.send(type, id, payload); return this.wait(value => value.requestId === id);
   } };
   clients.push(client);
+  let serverProof;
+  if (options.key) {
+    const challenge = await client.request('getServerChallenge', {});
+    assert.equal(challenge.type, 'serverChallenge');
+    serverProof = createHmac('sha256', Buffer.from(options.key, 'hex'))
+      .update(['stargate-server-init', serverId, challenge.payload.challenge].join('\n')).digest('hex');
+  }
   const ready = await client.request('initNetwork', { serverId, name: serverId, host: '127.0.0.1', port: 30001,
-    dialSequenceVersion: 1, travelEnabled, world: profile, plugins: ['transfer-test'], forbiddenActions: { ChangeGameMode: true }, override });
+    dialSequenceVersion: 1, travelEnabled, world: profile, plugins: ['transfer-test'], forbiddenActions: { ChangeGameMode: true }, override,
+    serverProof, passwordProtected: options.protected, transferEndpoint: options.endpoint, serverCredentials: !!options.key, ...options.fields });
+  if (options.denied || options.deniedCode) {
+    assert.equal(ready.payload.code, options.deniedCode ?? 'server_unauthorized');
+    return client;
+  }
   assert.equal(ready.type, 'networkReady'); client.code = ready.payload.networkCode;
+  if (options.key) assert.equal(ready.payload.serverCredentials, true);
   return client;
 }
 
@@ -90,6 +107,116 @@ async function acceptAndRelease(a, b, id) {
   await a.wait(value => value.type === 'transferAccepted' && value.payload.transferId === id);
   a.send('transferReleased', randomUUID(), { transferId: id });
   assert.equal((await a.wait(value => value.type === 'transferReleased' && value.payload.transferId === id)).payload.state, 'RELEASED');
+}
+
+async function credentialsAndEntries(db) {
+  const network = 'secure-smoke';
+  const source = () => connect(secureSourceId, network, true, { key: serverKeys[secureSourceId], endpoint: true });
+  const target = () => connect(secureTargetId, network, true, { key: serverKeys[secureTargetId], endpoint: true, protected: true });
+  const password = randomBytes(12).toString('hex');
+  const changed = randomBytes(12).toString('hex');
+  const update = async (client, value) =>
+    assert.equal((await client.request('updateServerPassword', { password: value })).type, 'serverPasswordUpdated');
+  let a = await source(), b = await target();
+  await update(a, '');
+  const legacy = await connect('legacy-secure', network);
+  const gateA = (await a.request('registerGate', {})).payload.gateId;
+  const gateB = (await b.request('registerGate', {})).payload.gateId;
+  const alternate = (await b.request('registerGate', {})).payload.gateId;
+  assert.equal((await legacy.request('setEntryGate', { gateId: gateB })).payload.code, 'gate_not_owned_or_missing');
+  assert.equal((await b.request('setEntryGate', { gateId: gateB })).type, 'entryGateSet');
+  await a.wait(value => value.type === 'entryGatesChanged');
+  assert.deepEqual((await a.request('getEntryGates', {})).payload.gates.map(g => g.gateId), [gateB]);
+  assert.deepEqual((await a.request('syncAddressBook', { uid: 'undiscovered', pending: [] })).payload.gates, []);
+  await a.request('syncAddressBook', { uid: 'discovered', pending: [gateB, gateB] });
+  assert.equal((await b.request('setEntryGate', { gateId: alternate })).type, 'entryGateSet');
+  assert.deepEqual((await a.request('getEntryGates', {})).payload.gates.map(g => g.gateId), [alternate]);
+  assert.deepEqual((await a.request('syncAddressBook', { uid: 'discovered', pending: [] })).payload.gates, [gateB]);
+  const attempt = { uid: 'secure-traveller', sourceGateId: gateA, targetGateId: gateB, data };
+  await open(a, b, gateA, gateB);
+  assert.equal((await a.request('transferStart', { ...attempt, transferId: randomUUID() })).payload.code, 'credentials_unavailable');
+  await update(b, password);
+  const legacyGate = (await legacy.request('registerGate', {})).payload.gateId;
+  await open(legacy, b, legacyGate, gateB);
+  assert.equal((await legacy.request('transferStart', { ...attempt, sourceGateId: legacyGate, transferId: randomUUID() })).payload.code,
+    'credentials_unavailable');
+  const id = await prepare(a, b, gateA, gateB, attempt.uid);
+  assert.equal((await a.request('getTransferEndpoint', { transferId: id })).payload.code, 'transfer_not_found');
+  assert.equal((await b.request('transferAccepted', { transferId: id })).type, 'transferAcceptedAck');
+  const accepted = await a.wait(value => value.type === 'transferAccepted' && value.payload.transferId === id);
+  assert.equal(accepted.payload.password, undefined);
+  assert.equal((await b.request('getTransferEndpoint', { transferId: id })).payload.code, 'transfer_not_found');
+  assert.ok((await a.request('getTransferEndpoint', { transferId: id })).payload.password === password);
+  const servers = db.collection('servers');
+  const sealed = (await servers.findOne({ serverId: secureTargetId })).encryptedPassword;
+  assert.ok(sealed && !JSON.stringify(sealed).includes(password));
+  await stopRelay(); await startRelay();
+  assert.deepEqual((await servers.findOne({ serverId: secureTargetId })).encryptedPassword, sealed);
+  await connect(secureTargetId, network, true, { denied: true });
+  a = await source(); b = await target();
+  await update(a, '');
+  assert.equal((await a.request('getTransferEndpoint', { transferId: id })).payload.code, 'credentials_unavailable');
+  await update(b, changed);
+  assert.ok((await a.request('getTransferEndpoint', { transferId: id })).payload.password === changed);
+  assert.equal((await a.request('transferStatus', { transferId: id })).payload.password, undefined);
+  assert.deepEqual((await a.request('getEntryGates', {})).payload.gates.map(g => g.gateId), [alternate]);
+  a.send('transferReleased', randomUUID(), { transferId: id });
+  await a.wait(value => value.type === 'transferReleased' && value.payload.transferId === id);
+  assert.equal((await a.request('getTransferEndpoint', { transferId: id })).payload.code, 'credentials_unavailable');
+  assert.equal((await a.request('transferAbort', { transferId: id })).payload.state, 'ABORTED');
+  await update(b, '');
+  assert.equal((await servers.findOne({ serverId: secureTargetId })).encryptedPassword, undefined);
+  assert.equal((await b.request('unregisterGate', { gateId: alternate })).type, 'gateUnregistered');
+  assert.deepEqual((await a.request('getEntryGates', {})).payload.gates, []);
+  console.log('Verified protected endpoints, legacy denial, encrypted persistence and Entry Gate visibility');
+}
+
+async function compatibilityMigrations(db) {
+  const network = 'compat-migration-smoke';
+  const id = `compat-owner-${randomUUID()}`;
+  const v2Profile = { version: 2, gameMode: 'survival', restrictGameModeChange: true,
+    blueprintsRequireResources: true, oreAvailability: 'default', craftingProgression: true };
+  const expected = 'v2:b1708d59912005de15d6229c28245a85';
+  const v2Fields = { override: '', automaticNetworkVersion: 2, compatibilityProtocol: 2, compatibilityProfile: v2Profile };
+  let owner = await connect(id, network);
+  const peer = await connect(`compat-legacy-${randomUUID()}`, network);
+  const capability = await owner.request('getNetworkCompatibility', {});
+  assert.deepEqual(capability.payload.versions, [2]);
+  const gate = (await owner.request('registerGate', {})).payload.gateId;
+  assert.equal((await owner.request('setEntryGate', { gateId: gate })).type, 'entryGateSet');
+  assert.deepEqual((await peer.request('syncAddressBook', { uid: 'compat-discovered', pending: [gate] })).payload.gates, [gate]);
+  const transferId = randomUUID();
+  await db.collection('transfers').insertOne({ transferId, uid: 'compat-player', networkCode: network,
+    sourceServerId: id, targetServerId: 'other', sourceGateId: gate, targetGateId: 'other', state: 'CLAIMED',
+    payload: {}, createdAt: new Date(), updatedAt: new Date(), expiresAt: new Date(Date.now() + 60000) });
+  await connect(id, network, true, { fields: v2Fields, deniedCode: 'network_custody_pending' });
+  assert.equal((await owner.request('getEntryGates', {})).type, 'entryGates');
+  await db.collection('transfers').updateOne({ transferId }, { $set: { state: 'DONE' } });
+  owner = await connect(id, network, true, { fields: v2Fields });
+  assert.equal(owner.code, expected);
+  assert.equal(peer.code, network);
+  const peerV2 = await connect(`compat-v2-${randomUUID()}`, network, true, { fields: v2Fields });
+  assert.equal(peerV2.code, expected);
+  assert.deepEqual((await peerV2.request('getEntryGates', {})).payload.gates.map(row => row.gateId), [gate]);
+  assert.deepEqual((await peerV2.request('syncAddressBook', { uid: 'compat-discovered', pending: [] })).payload.gates, [gate]);
+  await connect(id, network, true, { deniedCode: 'compatibility_protocol_required' });
+  owner = await connect(id, network, true, { fields: { compatibilityProtocol: 2 } });
+  assert.equal(owner.code, network);
+  assert.equal((await db.collection('servers').findOne({ serverId: id })).entryGateId, gate);
+  assert(await db.collection('address_books').findOne({ networkCode: network, uid: 'compat-discovered', gateId: gate }));
+  await stopRelay();
+  await db.collection('servers').updateOne({ serverId: id }, { $set: { migration: { from: network, to: expected } } });
+  await db.collection('address_books').updateOne({ networkCode: expected, uid: 'compat-discovered', gateId: gate },
+    { $setOnInsert: { learnedAt: new Date() } }, { upsert: true });
+  await db.collection('gates').updateOne({ gateId: gate }, { $set: { networkCode: expected } });
+  await startRelay();
+  const recovered = await db.collection('servers').findOne({ serverId: id });
+  assert.equal(recovered.networkCode, expected);
+  assert.equal(recovered.entryGateId, gate);
+  assert.equal(recovered.migration, undefined);
+  assert(await db.collection('address_books').findOne({ networkCode: expected, uid: 'compat-discovered', gateId: gate }));
+  assert.equal(await db.collection('address_books').findOne({ networkCode: network, uid: 'compat-discovered', gateId: gate }), null);
+  console.log('Verified V2 mixed peers, custody guard, rollback and Mongo migration recovery');
 }
 
 async function run() {
@@ -225,6 +352,8 @@ async function run() {
     const foreign = await connect('foreign', 'other-network');
     assert.equal((await foreign.request('transferStatus', { transferId: first })).payload.code, 'transfer_not_found');
     console.log('Stargate transfer integration passed: dial priority, early warp denial, claim, crash/restart, pending replay, duplicate completion, return, abort/retry through same window, window expiry, ownership and single active transfer');
+    await credentialsAndEntries(mongo.db(databaseName));
+    await compatibilityMigrations(mongo.db(databaseName));
   } finally {
     await stopRelay();
     await mongo.db(databaseName).dropDatabase();

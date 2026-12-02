@@ -47,3 +47,24 @@ export function canonicalCode(world: WorldProfile, plugins: string[], forbiddenA
   return createHash('sha256').update(JSON.stringify({ world: normalized, plugins: sortedPlugins,
     forbiddenActions: sortedActions })).digest('hex').slice(0, 24);
 }
+
+export type CompatibilityProfileV2 = {
+  version: 2; gameMode: 'survival' | 'creative'; restrictGameModeChange: boolean;
+  blueprintsRequireResources: boolean; oreAvailability: 'off' | 'low' | 'default' | 'high' | 'very_high';
+  craftingProgression: boolean;
+};
+
+export function canonicalCodeV2(value: unknown): string {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('invalid_compatibility_profile');
+  const profile = value as Record<string, unknown>;
+  const keys = ['version', 'gameMode', 'restrictGameModeChange', 'blueprintsRequireResources', 'oreAvailability', 'craftingProgression'];
+  if (Object.keys(profile).length !== keys.length || keys.some(key => !(key in profile)) || profile.version !== 2
+      || !['survival', 'creative'].includes(profile.gameMode as string)
+      || typeof profile.restrictGameModeChange !== 'boolean'
+      || typeof profile.blueprintsRequireResources !== 'boolean'
+      || !['off', 'low', 'default', 'high', 'very_high'].includes(profile.oreAvailability as string)
+      || typeof profile.craftingProgression !== 'boolean') throw new Error('invalid_compatibility_profile');
+  const canonical = ['oz-stargate-compat/v2', profile.gameMode, profile.restrictGameModeChange,
+    profile.blueprintsRequireResources, profile.oreAvailability, profile.craftingProgression].join('\n');
+  return `v2:${createHash('sha256').update(canonical, 'utf8').digest('hex').slice(0, 32)}`;
+}

@@ -3,7 +3,7 @@
 
 ## Responsibility
 
-Persist network, server, gate and transfer state in MongoDB. Relay coordinates bounded opaque transfers while the plugin owns game inventory. Claimed transfers must not be automatically aborted.
+Persist network, server, gate and transfer state in MongoDB, including a single entry gate per server AES-GCM encrypted destination credentials, and recoverable network-membership migration. Relay coordinates bounded opaque transfers while the plugin owns game inventory. Claimed transfers must not be automatically aborted.
 
 ## Source and tests
 

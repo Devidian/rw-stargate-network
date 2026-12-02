@@ -3,7 +3,7 @@
 
 ## Responsibility
 
-Versioned WebSocket message parsing and dial coordination. Keep plugin and relay protocol changes compatible and preserve deadlines and correlation IDs.
+Versioned WebSocket message parsing, authenticated server challenges, credential delivery, versioned compatibility profiles, entry-gate synchronization and dial coordination. Keep plugin and relay protocol changes compatible and preserve deadlines and correlation IDs.
 
 ## Source and tests
 

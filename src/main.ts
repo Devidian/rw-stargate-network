@@ -2,29 +2,35 @@ import { TransferStateStore, type TransferRecord, type TransferState } from './t
 import { DialCoordinator, type DialPeer } from './dial-coordinator.js';
 import { observedGameHost } from './observed-host.js';
 import { createServer } from 'node:http';
-import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { MongoClient, MongoServerError, type Collection } from 'mongodb';
 import WebSocket, { WebSocketServer } from 'ws';
-import { canonicalCode, MAX_PAYLOAD, parseMessage, stringValue, TRANSFER_WINDOW_MS, type Message, type WorldProfile, WORLD_KEYS } from './protocol.js';
+import { canonicalCode, canonicalCodeV2, MAX_PAYLOAD, parseMessage, stringValue, TRANSFER_WINDOW_MS, type Message, type WorldProfile, WORLD_KEYS } from './protocol.js';
 
-type ServerRecord = { serverId: string; name: string; host: string; port: number; networkCode: string; computedCode: string; world: WorldProfile; plugins: string[]; forbiddenActions: Record<string, boolean>; travelEnabled: boolean; online: boolean; updatedAt: Date };
+type ServerRecord = { serverId: string; name: string; host: string; port: number; networkCode: string; computedCode: string; world: WorldProfile; plugins: string[]; forbiddenActions: Record<string, boolean>; travelEnabled: boolean; online: boolean; updatedAt: Date; passwordProtected?: boolean; encryptedPassword?: { iv: string; tag: string; ciphertext: string }; entryGateId?: string; migration?: { from: string; to: string } };
 type GateRecord = { gateId: string; serverId: string; networkCode: string; address?: string; localAddress?: string; alias?: string; createdAt: Date };
 type AddressBookRecord = { networkCode: string; uid: string; gateId: string; learnedAt: Date };
 type PlayerRecord = { uid: string; serverId: string; networkCode: string; name: string; playTimeSeconds: number; permissionGroup: string | null; updatedAt: Date };
-type Session = DialPeer & { socket: WebSocket; travelEnabled: boolean };
+type Session = DialPeer & { socket: WebSocket; travelEnabled: boolean; authenticated: boolean; passwordSynced: boolean; passwordRevision: number; credentialClient: boolean; endpointClient: boolean };
 type Window = { sourceServerId: string; targetServerId: string; sourceGateId: string; targetGateId: string; expiresAt: number; connectionId: string };
 
 export class StargateRelay {
   private readonly sessions = new Map<string, Session>();
   private readonly observedHosts = new WeakMap<WebSocket, string>();
+  private readonly challenges = new WeakMap<WebSocket, { value: string; expiresAt: number }>();
   private readonly dialing: DialCoordinator<Session>;
   private readonly windows = new Map<string, Window>();
+  private readonly membershipWrites = new Map<string, Promise<void>>();
   private readonly playerWrites = new Map<string, Promise<void>>();
+  private readonly credentialWrites = new Map<string, Promise<void>>();
+  private readonly entryWrites = new Map<string, Promise<void>>();
   private readonly transferStates: TransferStateStore;
   constructor(private readonly servers: Collection<ServerRecord>, private readonly gates: Collection<GateRecord>,
     private readonly players: Collection<PlayerRecord>, private readonly transfers: Collection<TransferRecord>,
     private readonly addressBooks: Collection<AddressBookRecord>,
-    private readonly erasureKeys: ReadonlyMap<string, string> = new Map()) {
+    private readonly erasureKeys: ReadonlyMap<string, string> = new Map(),
+    private readonly serverKeys: ReadonlyMap<string, string> = new Map(),
+    private readonly credentialKey?: Buffer) {
     this.transferStates = new TransferStateStore(transfers);
     const duration = (key: string, fallback: number, max: number) => {
       const value = Number(process.env[key] ?? fallback);
@@ -75,9 +81,16 @@ export class StargateRelay {
       this.transfers.createIndex({ sourceServerId: 1, state: 1 })
     ]);
     await this.servers.updateMany({}, { $set: { online: false } });
+    const interrupted = await this.servers.find({ migration: { $exists: true } }).toArray();
+    for (const server of interrupted) if (server.migration)
+      await this.migrateMembership(server.serverId, server.migration.from, server.migration.to);
   }
 
   async disconnect(socket: WebSocket): Promise<void> {
+    await this.withMembershipLocks(['\0registry'], () => this.disconnectLocked(socket));
+  }
+
+  private async disconnectLocked(socket: WebSocket): Promise<void> {
     const disconnected = [...this.sessions.values()].find(s => s.socket === socket)?.serverId;
     for (const [id, session] of this.sessions) {
       if (session.socket !== socket) continue;
@@ -92,8 +105,18 @@ export class StargateRelay {
   async receive(socket: WebSocket, raw: string): Promise<void> {
     let message: Message;
     try { message = parseMessage(raw); }
-    catch (error) { this.send(socket, 'error', 'invalid', { code: error instanceof Error ? error.message : 'invalid_message' }); return; }
+    catch (error) { this.send(socket, 'error', 'invalid', { code: error instanceof Error && !(error instanceof SyntaxError) ? error.message : 'invalid_message' }); return; }
     try {
+      if (message.type === 'getNetworkCompatibility') {
+        this.send(socket, 'networkCompatibility', message.requestId, { versions: [2] });
+        return;
+      }
+      if (message.type === 'getServerChallenge') {
+        const value = randomBytes(32).toString('hex');
+        this.challenges.set(socket, { value, expiresAt: Date.now() + 30_000 });
+        this.send(socket, 'serverChallenge', message.requestId, { challenge: value });
+        return;
+      }
       if (message.type === 'resolveHost') {
         const host = this.observedHosts.get(socket);
         if (!host) throw new Error('host_detection_unavailable');
@@ -104,17 +127,21 @@ export class StargateRelay {
       const session = [...this.sessions.values()].find(candidate => candidate.socket === socket);
       if (!session || session.networkCode !== message.networkCode) throw new Error('network_not_initialized');
       switch (message.type) {
-        case 'registerGate': await this.registerGate(session, message); break;
-        case 'setGateLocalAddress': await this.setGateLocalAddress(session, message); break;
-        case 'setGateAlias': await this.setGateAlias(session, message); break;
-        case 'unregisterGate': await this.unregisterGate(session, message); break;
+        case 'registerGate': await this.withRegistrySession(session, () => this.registerGate(session, message)); break;
+        case 'setEntryGate': await this.withRegistrySession(session, () => this.setEntryGate(session, message)); break;
+        case 'getEntryGates': await this.getEntryGates(session, message); break;
+        case 'updateServerPassword': await this.updateServerPassword(session, message); break;
+        case 'getTransferEndpoint': await this.getTransferEndpoint(session, message); break;
+        case 'setGateLocalAddress': await this.withRegistrySession(session, () => this.setGateLocalAddress(session, message)); break;
+        case 'setGateAlias': await this.withRegistrySession(session, () => this.setGateAlias(session, message)); break;
+        case 'unregisterGate': await this.withRegistrySession(session, () => this.unregisterGate(session, message)); break;
         case 'getAddressList': await this.addressList(session, message); break;
-        case 'syncAddressBook': await this.withPlayerWrite(session, message, () => this.syncAddressBook(session, message)); break;
+        case 'syncAddressBook': await this.withPlayerWrite(session, message, () => this.withRegistrySession(session, () => this.syncAddressBook(session, message))); break;
         case 'dialGate': await this.dialGate(session, message); break;
         case 'gateFree': case 'gateBlocked': await this.dialReply(session, message); break;
-        case 'updatePlayer': await this.withPlayerWrite(session, message, () => this.updatePlayer(session, message)); break;
+        case 'updatePlayer': await this.withPlayerWrite(session, message, () => this.withRegistrySession(session, () => this.updatePlayer(session, message))); break;
         case 'erasureProbe': await this.erasePlayer(session, message, true); break;
-        case 'erasePlayer': await this.withPlayerWrite(session, message, () => this.erasePlayer(session, message, false)); break;
+        case 'erasePlayer': await this.withPlayerWrite(session, message, () => this.withRegistrySession(session, () => this.erasePlayer(session, message, false))); break;
         case 'playerTrust': await this.playerTrust(session, message); break;
         case 'transferStart': await this.withPlayerWrite(session, message, () => this.transferStart(session, message)); break;
         case 'transferAccepted': await this.transferAccepted(session, message); break;
@@ -126,8 +153,32 @@ export class StargateRelay {
         default: throw new Error('unknown_event');
       }
     } catch (error) {
-      this.send(socket, 'error', message.requestId, { code: error instanceof Error ? error.message : 'internal_error' });
+      const code = error instanceof Error && /^[a-z][a-z0-9_]*$/.test(error.message) ? error.message : 'internal_error';
+      this.send(socket, 'error', message.requestId, { code });
     }
+  }
+
+  private async withMembershipLocks<T>(ids: string[], action: () => Promise<T>): Promise<T> {
+    const ordered = [...new Set(ids)].sort();
+    const previous = ordered.map(id => this.membershipWrites.get(id) ?? Promise.resolve());
+    let release!: () => void;
+    const barrier = new Promise<void>(resolve => { release = resolve; });
+    for (const id of ordered) this.membershipWrites.set(id, barrier);
+    try {
+      await Promise.all(previous.map(pending => pending.catch(() => {})));
+      return await action();
+    } finally {
+      release();
+      for (const id of ordered) if (this.membershipWrites.get(id) === barrier) this.membershipWrites.delete(id);
+    }
+  }
+
+  private async withRegistrySession<T>(session: Session, action: () => Promise<T>): Promise<T> {
+    return this.withMembershipLocks(['\0registry'], () => {
+      if (this.sessions.get(session.serverId) !== session || session.socket.readyState !== WebSocket.OPEN)
+        throw new Error('network_not_initialized');
+      return action();
+    });
   }
 
   private async withPlayerWrite(session: Session, message: Message, action: () => Promise<void>): Promise<void> {
@@ -187,8 +238,25 @@ export class StargateRelay {
   }
 
   private async initNetwork(socket: WebSocket, msg: Message): Promise<void> {
+    const serverId = stringValue(msg.payload.serverId, 128);
+    await this.withMembershipLocks(['\0registry', serverId], () => this.initNetworkLocked(socket, msg));
+  }
+
+  private async initNetworkLocked(socket: WebSocket, msg: Message): Promise<void> {
     const p = msg.payload;
     const serverId = stringValue(p.serverId, 128);
+    const expectedKey = this.serverKeys.get(serverId);
+    const proof = p.serverProof;
+    const challenge = this.challenges.get(socket);
+    this.challenges.delete(socket);
+    let authenticated = false;
+    if (expectedKey && challenge && challenge.expiresAt > Date.now() && typeof proof === 'string'
+        && /^[a-f0-9]{64}$/.test(proof)) {
+      const expected = createHmac('sha256', Buffer.from(expectedKey, 'hex'))
+        .update(['stargate-server-init', serverId, challenge.value].join('\n')).digest();
+      authenticated = timingSafeEqual(expected, Buffer.from(proof, 'hex'));
+    }
+    if ((expectedKey && !authenticated) || (!expectedKey && proof !== undefined)) throw new Error('server_unauthorized');
     const name = stringValue(p.name, 128);
     const host = stringValue(p.host, 255);
     const port = p.port;
@@ -206,39 +274,205 @@ export class StargateRelay {
     if (p.travelEnabled !== undefined && typeof p.travelEnabled !== 'boolean') throw new Error('invalid_travel_enabled');
     // Legacy plugin clients did not send this field and retain their existing routing.
     const travelEnabled = p.travelEnabled !== false;
-    const computedCode = canonicalCode(world, plugins, forbiddenActions);
+    if (p.passwordProtected !== undefined && typeof p.passwordProtected !== 'boolean') throw new Error('invalid_password_protected');
+    const legacyCode = canonicalCode(world, plugins, forbiddenActions);
+    if (p.automaticNetworkVersion !== undefined && p.automaticNetworkVersion !== 2)
+      throw new Error('unsupported_network_version');
+    const custodyCode = p.custodyNetworkCode === undefined ? undefined : stringValue(p.custodyNetworkCode, 128);
     const override = typeof p.override === 'string' && p.override.trim() ? stringValue(p.override, 128) : '';
     if (override && !/^[a-zA-Z0-9_-]+$/.test(override)) throw new Error('invalid_override');
-    const networkCode = override || computedCode;
+    const computedCode = p.automaticNetworkVersion === 2 && !custodyCode && !override
+      ? canonicalCodeV2(p.compatibilityProfile) : legacyCode;
+    let networkCode = override || computedCode;
     const active = this.sessions.get(serverId);
-    if (active && active.socket !== socket && active.socket.readyState === WebSocket.OPEN) {
-      this.dialing.disconnect(active);
-      active.socket.close(4001, 'replaced by server reconnect');
+    let previousClosed = false;
+    const closePreviousSession = () => {
+      if (!previousClosed && active && active.socket !== socket && active.socket.readyState === WebSocket.OPEN) {
+        previousClosed = true;
+        this.dialing.disconnect(active);
+        active.socket.close(4001, 'replaced by server reconnect');
+      }
+    };
+    let prior = await this.servers.findOne({ serverId });
+    if (custodyCode && (!prior || prior.networkCode !== custodyCode || prior.migration))
+      throw new Error('custody_network_mismatch');
+    if (custodyCode) networkCode = custodyCode;
+    if (prior?.migration) {
+      await this.migrateMembership(serverId, prior.migration.from, prior.migration.to);
+      prior = await this.servers.findOne({ serverId });
     }
-    const prior = await this.servers.findOne({ serverId });
+    if (prior?.networkCode.startsWith('v2:') && networkCode !== prior.networkCode && p.compatibilityProtocol !== 2)
+      throw new Error('compatibility_protocol_required');
+    const passwordProtected = (p.passwordProtected ?? prior?.passwordProtected) === true;
     if (prior && prior.networkCode !== networkCode) {
-      const owned = await this.gates.find({ serverId, networkCode: { $in: [prior.networkCode, networkCode] } }).toArray();
-      const gateIds = owned.map(gate => gate.gateId);
-      for (const gate of owned) {
-        if (gate.address && await this.gates.findOne({ networkCode, address: gate.address, gateId: { $ne: gate.gateId } })) throw new Error('network_address_collision');
-        if (gate.localAddress && await this.gates.findOne({ networkCode, localAddress: gate.localAddress, gateId: { $ne: gate.gateId } })) throw new Error('local_address_collision');
+      const activeTransfer = await this.transfers.findOne({
+        $or: [{ sourceServerId: serverId }, { targetServerId: serverId }],
+        state: { $in: ['PENDING', 'ACCEPTED', 'RELEASED', 'CLAIMED'] }
+      });
+      if (activeTransfer) throw new Error('network_custody_pending');
+      await this.migrateMembership(serverId, prior.networkCode, networkCode, true);
+      closePreviousSession();
+      if (active?.socket === socket) {
+        this.dialing.disconnect(active);
+        this.sessions.delete(serverId);
       }
-      if (gateIds.length) {
-        const learned = await this.addressBooks.find({ networkCode: prior.networkCode, gateId: { $in: gateIds } }).toArray();
-        for (const row of learned) await this.addressBooks.updateOne({ networkCode, uid: row.uid, gateId: row.gateId },
-          { $setOnInsert: { networkCode, uid: row.uid, gateId: row.gateId, learnedAt: row.learnedAt } }, { upsert: true });
-      }
-      await this.gates.updateMany({ serverId, networkCode: prior.networkCode }, { $set: { networkCode } });
-      await this.players.updateMany({ serverId, networkCode: prior.networkCode }, { $set: { networkCode } });
-      if (gateIds.length) await this.addressBooks.deleteMany({ networkCode: prior.networkCode, gateId: { $in: gateIds } });
+      await this.servers.updateOne({ serverId, networkCode: prior.networkCode },
+        { $set: { migration: { from: prior.networkCode, to: networkCode } } });
+      await this.migrateMembership(serverId, prior.networkCode, networkCode);
     }
+    closePreviousSession();
     await this.servers.updateOne({ serverId }, { $set: { serverId, name, host, port: port as number,
-      networkCode, computedCode, world, plugins, forbiddenActions, travelEnabled, online: true, updatedAt: new Date() } }, { upsert: true });
-    this.sessions.set(serverId, { socket, serverId, networkCode, host, port: port as number, travelEnabled,
-      dialSequenceVersion: p.dialSequenceVersion === 1 ? 1 : 0 });
+      networkCode, computedCode, world, plugins, forbiddenActions, travelEnabled, passwordProtected, online: true, updatedAt: new Date() } }, { upsert: true });
+    const session: Session = { socket, serverId, networkCode, host, port: port as number, travelEnabled,
+      dialSequenceVersion: p.dialSequenceVersion === 1 ? 1 : 0, authenticated, passwordSynced: false, passwordRevision: 0,
+      credentialClient: p.serverCredentials === true, endpointClient: p.transferEndpoint === true };
+    if (socket.readyState !== WebSocket.OPEN) return;
+    this.sessions.set(serverId, session);
     this.send(socket, 'networkReady', msg.requestId, { networkCode, computedCode, dialSequenceVersion: 1,
-      ...(this.erasureKeys.has(serverId) ? { playerErasure: true } : {}), changed: !!prior && prior.networkCode !== networkCode });
-    await this.replayTransfers(this.sessions.get(serverId)!);
+      ...(this.erasureKeys.has(serverId) ? { playerErasure: true } : {}),
+      ...(authenticated && this.credentialKey ? { serverCredentials: true } : {}), entryGates: true, transferEndpoint: true, changed: !!prior && prior.networkCode !== networkCode });
+    if (prior && prior.networkCode !== networkCode) {
+      this.broadcastEntryChange(prior.networkCode);
+      this.broadcastEntryChange(networkCode);
+    }
+    await this.replayTransfers(session);
+  }
+
+  private async migrateMembership(serverId: string, from: string, to: string, validateOnly = false): Promise<void> {
+    const owned = await this.gates.find({ serverId }).toArray();
+    if (owned.some(gate => gate.networkCode !== from && gate.networkCode !== to))
+      throw new Error('network_migration_inconsistent');
+    const gateIds = owned.map(gate => gate.gateId);
+    for (const gate of owned) {
+      if (gate.address && await this.gates.findOne({ networkCode: to, address: gate.address, gateId: { $ne: gate.gateId } }))
+        throw new Error('network_address_collision');
+      if (gate.localAddress && await this.gates.findOne({ networkCode: to, localAddress: gate.localAddress, gateId: { $ne: gate.gateId } }))
+        throw new Error('local_address_collision');
+    }
+    if (validateOnly) return;
+    if (gateIds.length) {
+      const learned = await this.addressBooks.find({ networkCode: from, gateId: { $in: gateIds } }).toArray();
+      for (const row of learned) await this.addressBooks.updateOne({ networkCode: to, uid: row.uid, gateId: row.gateId },
+        { $setOnInsert: { networkCode: to, uid: row.uid, gateId: row.gateId, learnedAt: row.learnedAt } }, { upsert: true });
+    }
+    await this.gates.updateMany({ serverId, networkCode: from }, { $set: { networkCode: to } });
+    await this.players.updateMany({ serverId, networkCode: from }, { $set: { networkCode: to } });
+    if (gateIds.length) await this.addressBooks.deleteMany({ networkCode: from, gateId: { $in: gateIds } });
+    await this.servers.updateOne({ serverId, 'migration.from': from, 'migration.to': to },
+      { $set: { networkCode: to }, $unset: { migration: '' } });
+  }
+
+  private broadcastEntryChange(networkCode: string): void {
+    for (const peer of this.sessions.values()) if (peer.networkCode === networkCode)
+      this.send(peer.socket, 'entryGatesChanged', randomUUID(), {});
+  }
+
+  private async setEntryGate(session: Session, msg: Message): Promise<void> {
+    const { serverId, networkCode } = session;
+    const previous = this.entryWrites.get(serverId) ?? Promise.resolve();
+    const pending = previous.catch(() => {}).then(async () => {
+      const gateId = msg.payload.gateId;
+      if (gateId !== null && (typeof gateId !== 'string' || !await this.gates.findOne({
+        gateId, serverId, networkCode }))) throw new Error('gate_not_owned_or_missing');
+      if (this.sessions.get(serverId) !== session) throw new Error('network_not_initialized');
+      await this.servers.updateOne({ serverId, networkCode }, gateId === null
+        ? { $unset: { entryGateId: '' } } : { $set: { entryGateId: gateId as string } });
+      this.send(session.socket, 'entryGateSet', msg.requestId, { gateId });
+      this.broadcastEntryChange(networkCode);
+    });
+    this.entryWrites.set(serverId, pending);
+    try { await pending; }
+    finally { if (this.entryWrites.get(serverId) === pending) this.entryWrites.delete(serverId); }
+  }
+
+  private async getEntryGates(session: Session, msg: Message): Promise<void> {
+    const servers = await this.servers.find({ networkCode: session.networkCode, entryGateId: { $exists: true } })
+      .project({ _id: 0, serverId: 1, entryGateId: 1 }).toArray();
+    const gates = await this.gates.find({ networkCode: session.networkCode,
+      gateId: { $in: servers.map(server => server.entryGateId) } }).toArray();
+    const owned = gates.filter(gate => servers.some(server => server.serverId === gate.serverId && server.entryGateId === gate.gateId));
+    this.send(session.socket, 'entryGates', msg.requestId, { gates: owned.map(gate => ({ gateId: gate.gateId,
+      address: gate.address ?? gate.gateId, localAddress: gate.localAddress ?? null, alias: gate.alias ?? '' })) });
+  }
+
+  private async updateServerPassword(session: Session, msg: Message): Promise<void> {
+    if (!session.authenticated || !this.credentialKey) throw new Error('credentials_unavailable');
+    const revision = ++session.passwordRevision;
+    session.passwordSynced = false;
+    const password = msg.payload.password;
+    if (typeof password !== 'string' || Buffer.byteLength(password, 'utf8') > 1024) throw new Error('invalid_password');
+    const protection = msg.payload.passwordProtected;
+    if (protection !== undefined && typeof protection !== 'boolean') throw new Error('invalid_password_protected');
+    const serverId = session.serverId;
+    const flags = typeof protection === 'boolean' ? { passwordProtected: protection } : {};
+    let update: { $set: Partial<ServerRecord>; $unset?: { encryptedPassword: '' } };
+    if (password === '') update = { $set: flags, $unset: { encryptedPassword: '' } };
+    else {
+      const iv = randomBytes(12);
+      const cipher = createCipheriv('aes-256-gcm', this.credentialKey, iv);
+      cipher.setAAD(Buffer.from(serverId));
+      const ciphertext = Buffer.concat([cipher.update(password, 'utf8'), cipher.final()]);
+      update = { $set: { ...flags, encryptedPassword: {
+        iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), ciphertext: ciphertext.toString('base64') } } };
+    }
+    const previous = this.credentialWrites.get(serverId) ?? Promise.resolve();
+    const pending = previous.catch(() => {}).then(async () => {
+      if (this.sessions.get(serverId) !== session) throw new Error('network_not_initialized');
+      await this.servers.updateOne({ serverId }, update);
+    });
+    this.credentialWrites.set(serverId, pending);
+    try {
+      await pending;
+      if (this.sessions.get(serverId) !== session) throw new Error('network_not_initialized');
+      if (this.credentialWrites.get(serverId) === pending && session.passwordRevision === revision) {
+        session.passwordSynced = true;
+        this.send(session.socket, 'serverPasswordUpdated', msg.requestId, {});
+      }
+    } finally {
+      if (this.credentialWrites.get(serverId) === pending) this.credentialWrites.delete(serverId);
+    }
+    if (session.passwordSynced) await this.replayPending(session);
+  }
+
+  private protectedDestination(server: ServerRecord): boolean {
+    return !!(server.passwordProtected || server.encryptedPassword);
+  }
+
+  private checkDestination(source: Session, target: Session, server: ServerRecord): void {
+    if (this.sessions.get(source.serverId) !== source || this.sessions.get(target.serverId) !== target
+        || target.networkCode !== source.networkCode || !target.travelEnabled) throw new Error('gate_offline');
+    if ((target.authenticated && target.credentialClient && this.credentialKey && !target.passwordSynced)
+        || (this.protectedDestination(server) && (!source.authenticated || !source.endpointClient
+        || !target.authenticated || !target.passwordSynced || !this.credentialKey || !server.encryptedPassword)))
+      throw new Error('credentials_unavailable');
+  }
+
+  private async getTransferEndpoint(session: Session, msg: Message): Promise<void> {
+    if (!session.endpointClient) throw new Error('credentials_unavailable');
+    const transfer = await this.transfers.findOne({ transferId: this.transferId(msg), sourceServerId: session.serverId,
+      networkCode: session.networkCode, state: { $in: ['ACCEPTED', 'RELEASED'] }, expiresAt: { $gt: new Date() } });
+    if (!transfer) throw new Error('transfer_not_found');
+    const target = this.sessions.get(transfer.targetServerId);
+    const revision = target?.passwordRevision;
+    const server = await this.servers.findOne({ serverId: transfer.targetServerId, networkCode: session.networkCode });
+    if (!server || !target) throw new Error('gate_offline');
+    if (target.passwordRevision !== revision) throw new Error('credentials_unavailable');
+    this.checkDestination(session, target, server);
+    let password: string | undefined;
+    if (server.encryptedPassword) {
+      if (transfer.state !== 'ACCEPTED' || !this.credentialKey) throw new Error('credentials_unavailable');
+      try {
+        const encrypted = server.encryptedPassword;
+        const decipher = createDecipheriv('aes-256-gcm', this.credentialKey, Buffer.from(encrypted.iv, 'base64'));
+        decipher.setAAD(Buffer.from(server.serverId));
+        decipher.setAuthTag(Buffer.from(encrypted.tag, 'base64'));
+        password = Buffer.concat([decipher.update(Buffer.from(encrypted.ciphertext, 'base64')), decipher.final()]).toString('utf8');
+      } catch { throw new Error('credentials_unavailable'); }
+    }
+    if (this.sessions.get(session.serverId) !== session || this.sessions.get(target.serverId) !== target)
+      throw new Error('network_not_initialized');
+    this.send(session.socket, 'transferEndpoint', msg.requestId, { transferId: transfer.transferId,
+      state: transfer.state, host: server.host, port: server.port, ...(password !== undefined ? { password } : {}) });
   }
 
   private async registerGate(session: Session, msg: Message): Promise<void> {
@@ -301,6 +535,7 @@ export class StargateRelay {
     await this.gates.updateOne({ gateId, serverId: session.serverId, networkCode: session.networkCode },
       { $set: { localAddress } });
     this.send(session.socket, 'gateLocalAddressSet', msg.requestId, { gateId, localAddress });
+    this.broadcastEntryChange(session.networkCode);
   }
 
   private async unregisterGate(session: Session, msg: Message): Promise<void> {
@@ -312,6 +547,8 @@ export class StargateRelay {
     const result = await this.gates.deleteOne({ gateId, serverId: session.serverId, networkCode: session.networkCode });
     if (!result.deletedCount) throw new Error('gate_not_owned_or_missing');
     await this.addressBooks.deleteMany({ networkCode: session.networkCode, gateId });
+    const entry = await this.servers.updateOne({ serverId: session.serverId, entryGateId: gateId }, { $unset: { entryGateId: '' } });
+    if (entry.modifiedCount) this.broadcastEntryChange(session.networkCode);
     this.send(session.socket, 'gateUnregistered', msg.requestId, { gateId });
     for (const peer of this.sessions.values()) if (peer.networkCode === session.networkCode)
       this.send(peer.socket, 'addressRemoved', randomUUID(), { gateId });
@@ -328,6 +565,7 @@ export class StargateRelay {
       alias === '' ? { $unset: { alias: '' } } : { $set: { alias } });
     if (!result.matchedCount) throw new Error('gate_not_owned_or_missing');
     this.send(session.socket, 'gateAliasSet', msg.requestId, { gateId, alias });
+    this.broadcastEntryChange(session.networkCode);
   }
 
   private async syncAddressBook(session: Session, msg: Message): Promise<void> {
@@ -412,6 +650,17 @@ export class StargateRelay {
   }
 
   private async transferStart(session: Session, msg: Message): Promise<void> {
+    const targetGateId = stringValue(msg.payload.targetGateId, 80);
+    const window = this.windows.get(`${session.serverId}:${targetGateId}`);
+    const ids = window ? ['\0registry', session.serverId, window.targetServerId] : ['\0registry', session.serverId];
+    await this.withMembershipLocks(ids, () => {
+      if (this.windows.get(`${session.serverId}:${targetGateId}`) !== window) throw new Error('gate_not_open');
+      return this.transferStartLocked(session, msg);
+    });
+  }
+
+  private async transferStartLocked(session: Session, msg: Message): Promise<void> {
+    if (this.sessions.get(session.serverId) !== session) throw new Error('network_not_initialized');
     const transferId = this.transferId(msg);
     const uid = stringValue(msg.payload.uid, 128);
     const sourceGateId = stringValue(msg.payload.sourceGateId, 80);
@@ -431,6 +680,9 @@ export class StargateRelay {
         || !await this.gates.findOne({ gateId: targetGateId, serverId: target.serverId, networkCode: session.networkCode })) {
       throw new Error('gate_unavailable');
     }
+    const destination = await this.servers.findOne({ serverId: target.serverId, networkCode: session.networkCode });
+    if (!destination) throw new Error('gate_offline');
+    this.checkDestination(session, target, destination);
     const data = msg.payload.data;
     if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('invalid_transfer_data');
     const payload = data as Record<string, unknown>;
@@ -473,7 +725,18 @@ export class StargateRelay {
   }
 
   private async transferReleased(session: Session, msg: Message): Promise<void> {
-    const latest = await this.transferStates.release(this.transferId(msg), session.serverId, session.networkCode);
+    const id = this.transferId(msg);
+    const transfer = await this.transfers.findOne({ transferId: id, sourceServerId: session.serverId,
+      networkCode: session.networkCode, state: 'ACCEPTED' });
+    if (transfer) {
+      const target = this.sessions.get(transfer.targetServerId);
+      const server = await this.servers.findOne({ serverId: transfer.targetServerId, networkCode: session.networkCode });
+      if (server && this.protectedDestination(server)) {
+        if (!target) throw new Error('gate_offline');
+        this.checkDestination(session, target, server);
+      }
+    }
+    const latest = await this.transferStates.release(id, session.serverId, session.networkCode);
     this.notifySource(latest, 'transferReleased');
   }
 
@@ -504,7 +767,8 @@ export class StargateRelay {
     const target = transfer.sourceServerId === session.serverId
       ? await this.servers.findOne({ serverId: transfer.targetServerId }) : null;
     this.send(session.socket, 'transferStatus', msg.requestId,
-      { ...this.statusPayload(transfer), ...(target ? { host: target.host, port: target.port } : {}) });
+      { ...this.statusPayload(transfer), ...(target && !this.protectedDestination(target)
+        ? { host: target.host, port: target.port } : {}) });
   }
 
   private statusPayload(transfer: TransferRecord): Record<string, unknown> {
@@ -525,7 +789,8 @@ export class StargateRelay {
     const target = this.sessions.get(transfer.targetServerId);
     void this.servers.findOne({ serverId: transfer.targetServerId }).then(server => {
       this.send(source.socket, type, transfer.transferId,
-        { ...this.statusPayload(transfer), ...(server && target ? { host: server.host, port: server.port } : {}) });
+        { ...this.statusPayload(transfer), ...(server && target && !this.protectedDestination(server)
+          ? { host: server.host, port: server.port } : {}) });
     }).catch(error => console.error('transfer_notify_error', error));
   }
 
@@ -535,10 +800,15 @@ export class StargateRelay {
       this.statusPayload(transfer));
   }
 
-  private async replayTransfers(session: Session): Promise<void> {
+  private async replayPending(session: Session): Promise<void> {
     const targetPending = await this.transfers.find({ targetServerId: session.serverId,
       networkCode: session.networkCode, state: 'PENDING' }).limit(256).toArray();
+    if (this.sessions.get(session.serverId) !== session) return;
     for (const transfer of targetPending) if (transfer.expiresAt.getTime() > Date.now()) this.deliverIncoming(transfer);
+  }
+
+  private async replayTransfers(session: Session): Promise<void> {
+    if (!(session.authenticated && session.credentialClient && this.credentialKey)) await this.replayPending(session);
     const sourceAccepted = await this.transfers.find({ sourceServerId: session.serverId,
       networkCode: session.networkCode, state: { $in: ['ACCEPTED', 'RELEASED', 'CLAIMED', 'DONE', 'ABORTED'] } })
       .sort({ updatedAt: -1 }).limit(256).toArray();
@@ -571,9 +841,21 @@ async function main(): Promise<void> {
     throw new Error('invalid_stargate_erasure_keys');
   }
   const erasureKeys = new Map(Object.entries(configuredKeys as Record<string, string>));
+  let configuredServerKeys: unknown;
+  try { configuredServerKeys = JSON.parse(process.env.STARGATE_SERVER_KEYS_JSON ?? '{}'); }
+  catch { throw new Error('invalid_stargate_server_keys'); }
+  if (!configuredServerKeys || typeof configuredServerKeys !== 'object' || Array.isArray(configuredServerKeys)
+      || Object.entries(configuredServerKeys).some(([id, key]) => !/^[a-f0-9-]{36}$/.test(id)
+        || typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key))
+      || new Set(Object.values(configuredServerKeys)).size !== Object.values(configuredServerKeys).length)
+    throw new Error('invalid_stargate_server_keys');
+  const serverKeys = new Map(Object.entries(configuredServerKeys as Record<string, string>));
+  const credentialKeyHex = process.env.STARGATE_CREDENTIAL_KEY;
+  if (credentialKeyHex && !/^[a-f0-9]{64}$/.test(credentialKeyHex)) throw new Error('invalid_stargate_credential_key');
+  const credentialKey = credentialKeyHex ? Buffer.from(credentialKeyHex, 'hex') : undefined;
   const relay = new StargateRelay(db.collection<ServerRecord>('servers'), db.collection<GateRecord>('gates'),
     db.collection<PlayerRecord>('players'), db.collection<TransferRecord>('transfers'),
-    db.collection<AddressBookRecord>('address_books'), erasureKeys);
+    db.collection<AddressBookRecord>('address_books'), erasureKeys, serverKeys, credentialKey);
   await relay.initialize();
   const server = createServer((req, res) => {
     if (req.url === '/health') { res.writeHead(200); res.end('ok'); return; }
