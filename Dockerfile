@@ -7,7 +7,7 @@ COPY .yarn/releases ./.yarn/releases
 RUN corepack enable && yarn install --immutable
 COPY tsconfig.json tsconfig.build.json ./
 COPY src ./src
-COPY scripts/code-migration-smoke.js scripts/transfer-state-smoke.js ./scripts/
+COPY scripts/code-migration-smoke.js scripts/transfer-state-smoke.js scripts/credential-entry-smoke.js ./scripts/
 RUN yarn test
 
 FROM node:24-alpine
