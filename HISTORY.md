@@ -1,5 +1,9 @@
 # History
 
+## 0.7.1 — 2027-01-01
+
+- Update the MongoDB driver and WebSocket library to address security advisories.
+
 ## 0.7.0 — 2027-01-01
 
 - Add opt-in world presence and gate-owned sector, region and biome metadata to protocol v1. Preserve discovery and entry visibility.
