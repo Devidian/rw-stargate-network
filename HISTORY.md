@@ -1,5 +1,9 @@
 # History
 
+## 0.7.0 — 2027-01-01
+
+- Add opt-in world presence and gate-owned sector, region and biome metadata to protocol v1. Preserve discovery and entry visibility.
+
 ## 0.5.3 — 2026-11-27
 
 - Keep durable transfer transitions in one MongoDB-backed owner and preserve the existing transfer protocol and records.

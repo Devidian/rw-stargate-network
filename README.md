@@ -41,7 +41,7 @@ An erasure request is signed and scoped to the registered server and network. Th
 
 ## Docker release
 
-Use `devidian/rw-stargate-network:0.6.0` with the example Compose file. Copy the example to your own deployment directory and run `docker compose -f docker-compose.example.yml up -d`. Keep MongoDB on the private Compose network and persist its volume. An existing MongoDB can also be used through `MONGODB_URI` and a dedicated `MONGODB_DATABASE`; a second MongoDB container is unnecessary. Installing this image alone does not configure a public proxy.
+Use `devidian/rw-stargate-network:0.7.0` with the example Compose file. Copy the example to your own deployment directory and run `docker compose -f docker-compose.example.yml up -d`. Keep MongoDB on the private Compose network and persist its volume. An existing MongoDB can also be used through `MONGODB_URI` and a dedicated `MONGODB_DATABASE`; a second MongoDB container is unnecessary. Installing this image alone does not configure a public proxy.
 
 Back up MongoDB and every participating plugin/player database before upgrades. Stop new travel and resolve active transfers before rollback. Upgrade the relay before OZ Stargate 0.6.0; do not downgrade one side while transfers are in flight. Protocol v1 remains in use. The relay adds optional gate address and alias fields and unique indexes; existing gate and transfer records remain readable.
 
@@ -80,6 +80,38 @@ an owned registered gate or null. `getEntryGates` returns current network entry
 gates independent of discovery. `entryGatesChanged` invalidates cached lists.
 Deleting the selected gate clears the server pointer. The plugin chooses and
 synchronizes any default gate. Entry visibility does not alter discovery data.
+
+## DHD map metadata
+
+The relay advertises `gateMetadata: true` in `networkReady`. Plugins opt in
+with the same flag in `initNetwork`. Without the capability, plugins can use
+the original registration and address-book messages. The protocol stays at v1.
+
+An owning server can include optional `sectorX` and `sectorZ` (a pair of signed
+32-bit integers), `region` and `biome` in `registerGate`. For an existing gate,
+`setGateMetadata` takes the same fields and `gateId` and returns
+`gateMetadataSet`. Region and biome names accept up to 64 letters, digits,
+spaces, hyphens or underscores. The relay checks the current session, owning
+server and network before updating the gate. Authentication of server IDs
+depends on the server key configuration described above. Omitted or null
+fields preserve existing values. Repeating an unchanged update avoids a write
+and notification. Existing gate records need no migration. Only `gates` stores
+these fields. A relay downgrade leaves the extra fields in MongoDB.
+
+For opted-in servers with travel enabled, `entryGates.worlds` lists the same
+network's travel-enabled servers with `serverId`, `name` and live `online`
+status. Disconnected servers remain listed. The existing `entryGates.gates`
+and `addressBook.details` responses include `serverId`, `entry` and available
+map fields for these owners. The relay keeps the existing entry and learned
+address filters. The world list contains no gate information. Personal names
+stay local to the plugin.
+
+An `entryGatesChanged` event signals a change in presence or entry data.
+The optional `metadataChanged: true` flag also invalidates cached metadata for
+learned gates. Clients should refresh only authorized address books and
+coalesce repeated invalidations. Players still need the plugin's consent and
+visibility checks before display. The isolated transfer smoke exercises
+metadata ownership, offline worlds and mixed client versions.
 
 ## Automatic compatibility profile V2
 

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { canonicalCode, canonicalCodeV2, parseMessage } from './protocol.js';
+import { canonicalCode, canonicalCodeV2, gateMetadata, parseMessage } from './protocol.js';
 import { observedGameHost } from './observed-host.js';
 
 const world = {
@@ -18,6 +18,14 @@ assert.deepEqual(parseMessage(JSON.stringify({ v: 1, type: 'getAddressList', req
   { v: 1, type: 'getAddressList', requestId: 'a1', networkCode: undefined, payload: {} });
 assert.throws(() => parseMessage(JSON.stringify({ v: 2, type: 'getAddressList', requestId: 'a1', payload: {} })), /unsupported_version/);
 assert.throws(() => parseMessage(JSON.stringify({ v: 1, type: 'getAddressList', requestId: 'a1', payload: [] })), /invalid_payload/);
+assert.deepEqual(gateMetadata({ sectorX: null, sectorZ: null, biome: '', region: null }), {});
+assert.deepEqual(gateMetadata({ sectorX: -4, sectorZ: 0, biome: 'Forest', personal: 'Private' }),
+  { sectorX: -4, sectorZ: 0, biome: 'Forest' });
+for (const sectorX of [3.5, '4', 2147483648, -2147483649, undefined]) {
+  assert.throws(() => gateMetadata({ sectorX, sectorZ: 1 }), /invalid_gate_sector/);
+}
+assert.throws(() => gateMetadata({ region: 'invalid\nvalue' }), /invalid_gate_metadata/);
+assert.throws(() => gateMetadata({ biome: 'a'.repeat(65) }), /invalid_gate_metadata/);
 assert.equal(observedGameHost('82.165.51.138', undefined), '82.165.51.138');
 assert.equal(observedGameHost('172.20.0.5', '82.165.51.138'), '82.165.51.138');
 assert.equal(observedGameHost('172.20.0.5', undefined), null);

@@ -75,6 +75,7 @@ async function connect(serverId, override = 'transfer-smoke', travelEnabled = tr
     return client;
   }
   assert.equal(ready.type, 'networkReady'); client.code = ready.payload.networkCode;
+  if (options.fields?.gateMetadata) assert.equal(ready.payload.gateMetadata, true);
   if (options.key) assert.equal(ready.payload.serverCredentials, true);
   return client;
 }
@@ -219,11 +220,67 @@ async function compatibilityMigrations(db) {
   console.log('Verified V2 mixed peers, custody guard, rollback and Mongo migration recovery');
 }
 
+async function checkMapRegistry(db) {
+  const map = { fields: { gateMetadata: true } };
+  const viewer = await connect('map-viewer', 'map-test', true, map);
+  await viewer.wait(msg => msg.type === 'entryGatesChanged');
+  const owner = await connect('map-owner', 'map-test', true, map);
+  await viewer.wait(msg => msg.type === 'entryGatesChanged');
+  const legacy = await connect('map-legacy', 'map-test');
+  await viewer.wait(msg => msg.type === 'entryGatesChanged');
+  const disabled = await connect('map-disabled', 'map-test', false, map);
+  const other = await connect('map-other', 'other-network', true, map);
+  const gateId = 'LOCAL00000000001';
+  const location = { sectorX: -1, sectorZ: 0, region: 'Temperate', biome: 'Forest' };
+  const registration = await owner.request('registerGate', { gateId, ...location, personal: 'Private' });
+  assert.equal(registration.type, 'gateRegistered');
+  const stored = await db.collection('gates').findOne({ gateId });
+  assert.equal(stored.personal, undefined);
+  assert.equal(stored.sectorZ, 0);
+  const update = { gateId, biome: 'Desert', region: null };
+  assert.equal((await viewer.request('setGateMetadata', update)).payload.code, 'gate_not_owned_or_missing');
+  assert.equal((await other.request('setGateMetadata', update)).payload.code, 'gate_not_owned_or_missing');
+  assert.equal((await owner.request('setGateMetadata', { gateId, sectorX: 1 })).payload.code, 'invalid_gate_sector');
+  assert.equal((await owner.request('setGateMetadata', update)).type, 'gateMetadataSet');
+  await viewer.wait(msg => msg.type === 'entryGatesChanged' && msg.payload.metadataChanged);
+  const snapshot = await viewer.request('getEntryGates', {});
+  assert.deepEqual(snapshot.payload.gates, []);
+  assert.deepEqual(snapshot.payload.worlds.map(w => w.serverId).sort(), ['map-legacy', 'map-owner', 'map-viewer']);
+  assert.ok(snapshot.payload.worlds.every(w => w.online));
+  assert.equal((await disabled.request('getEntryGates', {})).payload.worlds, undefined);
+  assert.deepEqual((await other.request('getEntryGates', {})).payload.gates, []);
+  assert.deepEqual((await viewer.request('syncAddressBook', { uid: 'unknown', pending: [] })).payload.details, []);
+  const known = await viewer.request('syncAddressBook', { uid: 'known', pending: [gateId] });
+  const detail = { gateId, address: registration.payload.address, localAddress: gateId, alias: '',
+    ...location, biome: 'Desert', serverId: 'map-owner', entry: false };
+  assert.deepEqual(known.payload.details, [detail]);
+  const learned = await db.collection('address_books').findOne({ uid: 'known', gateId });
+  assert.equal(learned.sectorX, undefined);
+  assert.equal(learned.biome, undefined);
+  assert.equal((await owner.request('setEntryGate', { gateId })).type, 'entryGateSet');
+  await viewer.wait(msg => msg.type === 'entryGatesChanged');
+  assert.deepEqual((await viewer.request('getEntryGates', {})).payload.gates, [{ ...detail, entry: true }]);
+  assert.deepEqual((await legacy.request('getEntryGates', {})).payload, {
+    gates: [{ gateId, address: registration.payload.address, localAddress: gateId, alias: '' }]
+  });
+  owner.socket.terminate();
+  await viewer.wait(msg => msg.type === 'entryGatesChanged');
+  const disconnected = await viewer.request('getEntryGates', {});
+  assert.equal(disconnected.payload.worlds.find(w => w.serverId === 'map-owner').online, false);
+  const oldOwner = await connect('map-owner', 'map-test');
+  assert.equal((await oldOwner.request('registerGate', { gateId })).payload.address, detail.address);
+  assert.deepEqual((await viewer.request('getEntryGates', {})).payload.gates, [{ ...detail, entry: true }]);
+  assert.deepEqual((await viewer.request('syncAddressBook', { uid: 'known', pending: [] })).payload.details,
+    [{ ...detail, entry: true }]);
+  console.log('Stargate map registry passed: ownership, discovery, offline worlds and legacy registration');
+}
+
 async function run() {
   const mongo = new MongoClient(mongoUri);
   await mongo.connect();
   try {
     await startRelay();
+    await checkMapRegistry(mongo.db(databaseName));
     let a = await connect('source'), b = await connect('target');
     const gateA = (await a.request('registerGate', {})).payload.gateId;
     const gateB = (await b.request('registerGate', {})).payload.gateId;

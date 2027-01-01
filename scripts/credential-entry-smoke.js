@@ -19,7 +19,19 @@ const transfers = {
   find() { return { limit() { return { async toArray() { return []; } }; } }; },
 };
 const gateId = 'LOCAL00000000001';
-const gates = { async findOne(query) { return query.gateId === gateId && query.serverId === targetId && query.networkCode === 'test' ? { gateId } : null; } };
+const gate = { gateId, serverId: targetId, networkCode: 'test' };
+let gateWrites = 0;
+const gates = {
+  async findOne(query) {
+    return Object.entries(query).every(([key, value]) => gate[key] === value) ? gate : null;
+  },
+  async updateOne(query, update) {
+    if (!await this.findOne(query)) return { matchedCount: 0 };
+    Object.assign(gate, update.$set);
+    gateWrites++;
+    return { matchedCount: 1 };
+  }
+};
 const relay = new StargateRelay(serverCollection, gates, {}, transfers, {}, new Map(), new Map([[targetId, token]]), key);
 function socket() { return { readyState: 1, sent: [], send(raw) { this.sent.push(JSON.parse(raw)); } }; }
 const source = { serverId: sourceId, networkCode: 'test', socket: socket(), authenticated: true, endpointClient: true };
@@ -45,6 +57,18 @@ async function run() {
   assert.equal(source.socket.sent.pop().type, 'entryGatesChanged');
   await relay.setEntryGate(target, message({ gateId: null }));
   assert.equal(servers.get(targetId).entryGateId, undefined);
+  const metadata = { gateId, sectorX: 0, sectorZ: -2, region: 'Temperate' };
+  await assert.rejects(relay.setGateMetadata(source, message(metadata)), /gate_not_owned_or_missing/);
+  source.gateMetadata = true;
+  source.travelEnabled = true;
+  await relay.setGateMetadata(target, message(metadata));
+  assert.deepEqual(source.socket.sent.pop().payload, { metadataChanged: true });
+  const notifications = source.socket.sent.length;
+  await relay.setGateMetadata(target, message(metadata));
+  await relay.setGateMetadata(target, message({ gateId, region: null }));
+  assert.equal(gateWrites, 1);
+  assert.equal(source.socket.sent.length, notifications);
+  assert.equal(gate.region, 'Temperate');
   await relay.updateServerPassword(target, message({ password: 'secret example' }));
   const stored = JSON.stringify(servers.get(targetId));
   assert(!stored.includes('secret example'));

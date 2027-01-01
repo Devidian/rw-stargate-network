@@ -5,6 +5,8 @@
 
 Persist network, server, gate and transfer state in MongoDB, including a single entry gate per server AES-GCM encrypted destination credentials, and recoverable network-membership migration. Relay coordinates bounded opaque transfers while the plugin owns game inventory. Claimed transfers must not be automatically aborted.
 
+The owning server supplies optional sector coordinates, region and biome. The relay persists them in the gate registry and projects them only into authorized entry and learned gate details. Address books store gate IDs. World presence comes from live sessions and retained server records in the same travel network.
+
 ## Source and tests
 
 - [`StargateRelay`](../../src/main.ts) handles registry and transfer requests. [`TransferStateStore`](../../src/transfer-state.ts) owns durable acceptance, release, claim, completion, abort and expiry transitions. [Protocol](../../src/protocol.ts) supplies payload limits and timing.

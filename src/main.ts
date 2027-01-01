@@ -5,13 +5,15 @@ import { createServer } from 'node:http';
 import { createCipheriv, createDecipheriv, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { MongoClient, MongoServerError, type Collection } from 'mongodb';
 import WebSocket, { WebSocketServer } from 'ws';
-import { canonicalCode, canonicalCodeV2, MAX_PAYLOAD, parseMessage, stringValue, TRANSFER_WINDOW_MS, type Message, type WorldProfile, WORLD_KEYS } from './protocol.js';
+import { canonicalCode, canonicalCodeV2, gateMetadata, MAX_PAYLOAD, parseMessage, stringValue, TRANSFER_WINDOW_MS,
+  type GateMetadata, type Message, type WorldProfile, WORLD_KEYS } from './protocol.js';
 
 type ServerRecord = { serverId: string; name: string; host: string; port: number; networkCode: string; computedCode: string; world: WorldProfile; plugins: string[]; forbiddenActions: Record<string, boolean>; travelEnabled: boolean; online: boolean; updatedAt: Date; passwordProtected?: boolean; encryptedPassword?: { iv: string; tag: string; ciphertext: string }; entryGateId?: string; migration?: { from: string; to: string } };
-type GateRecord = { gateId: string; serverId: string; networkCode: string; address?: string; localAddress?: string; alias?: string; createdAt: Date };
+type GateRecord = GateMetadata & { gateId: string; serverId: string; networkCode: string; address?: string; localAddress?: string; alias?: string; createdAt: Date };
+type MapWorld = Pick<ServerRecord, 'serverId' | 'name' | 'entryGateId' | 'travelEnabled'>;
 type AddressBookRecord = { networkCode: string; uid: string; gateId: string; learnedAt: Date };
 type PlayerRecord = { uid: string; serverId: string; networkCode: string; name: string; playTimeSeconds: number; permissionGroup: string | null; updatedAt: Date };
-type Session = DialPeer & { socket: WebSocket; travelEnabled: boolean; authenticated: boolean; passwordSynced: boolean; passwordRevision: number; credentialClient: boolean; endpointClient: boolean };
+type Session = DialPeer & { socket: WebSocket; travelEnabled: boolean; authenticated: boolean; passwordSynced: boolean; passwordRevision: number; credentialClient: boolean; endpointClient: boolean; gateMetadata?: boolean };
 type Window = { sourceServerId: string; targetServerId: string; sourceGateId: string; targetGateId: string; expiresAt: number; connectionId: string };
 
 export class StargateRelay {
@@ -97,6 +99,7 @@ export class StargateRelay {
       this.dialing.disconnect(session);
       this.sessions.delete(id);
       await this.servers.updateOne({ serverId: id }, { $set: { online: false, updatedAt: new Date() } });
+      if (session.travelEnabled) this.broadcastMapChange(session.networkCode);
     }
     for (const [key, window] of this.windows) if (window.sourceServerId === disconnected
         || window.targetServerId === disconnected) this.windows.delete(key);
@@ -129,11 +132,12 @@ export class StargateRelay {
       switch (message.type) {
         case 'registerGate': await this.withRegistrySession(session, () => this.registerGate(session, message)); break;
         case 'setEntryGate': await this.withRegistrySession(session, () => this.setEntryGate(session, message)); break;
-        case 'getEntryGates': await this.getEntryGates(session, message); break;
+        case 'getEntryGates': await this.withRegistrySession(session, () => this.getEntryGates(session, message)); break;
         case 'updateServerPassword': await this.updateServerPassword(session, message); break;
         case 'getTransferEndpoint': await this.getTransferEndpoint(session, message); break;
         case 'setGateLocalAddress': await this.withRegistrySession(session, () => this.setGateLocalAddress(session, message)); break;
         case 'setGateAlias': await this.withRegistrySession(session, () => this.setGateAlias(session, message)); break;
+        case 'setGateMetadata': await this.withRegistrySession(session, () => this.setGateMetadata(session, message)); break;
         case 'unregisterGate': await this.withRegistrySession(session, () => this.unregisterGate(session, message)); break;
         case 'getAddressList': await this.addressList(session, message); break;
         case 'syncAddressBook': await this.withPlayerWrite(session, message, () => this.withRegistrySession(session, () => this.syncAddressBook(session, message))); break;
@@ -325,15 +329,19 @@ export class StargateRelay {
       networkCode, computedCode, world, plugins, forbiddenActions, travelEnabled, passwordProtected, online: true, updatedAt: new Date() } }, { upsert: true });
     const session: Session = { socket, serverId, networkCode, host, port: port as number, travelEnabled,
       dialSequenceVersion: p.dialSequenceVersion === 1 ? 1 : 0, authenticated, passwordSynced: false, passwordRevision: 0,
-      credentialClient: p.serverCredentials === true, endpointClient: p.transferEndpoint === true };
+      credentialClient: p.serverCredentials === true, endpointClient: p.transferEndpoint === true,
+      gateMetadata: p.gateMetadata === true };
     if (socket.readyState !== WebSocket.OPEN) return;
     this.sessions.set(serverId, session);
     this.send(socket, 'networkReady', msg.requestId, { networkCode, computedCode, dialSequenceVersion: 1,
       ...(this.erasureKeys.has(serverId) ? { playerErasure: true } : {}),
-      ...(authenticated && this.credentialKey ? { serverCredentials: true } : {}), entryGates: true, transferEndpoint: true, changed: !!prior && prior.networkCode !== networkCode });
+      ...(authenticated && this.credentialKey ? { serverCredentials: true } : {}), entryGates: true, gateMetadata: true,
+      transferEndpoint: true, changed: !!prior && prior.networkCode !== networkCode });
     if (prior && prior.networkCode !== networkCode) {
       this.broadcastEntryChange(prior.networkCode);
       this.broadcastEntryChange(networkCode);
+    } else if (travelEnabled || prior?.travelEnabled) {
+      this.broadcastMapChange(networkCode, !!prior && prior.travelEnabled !== travelEnabled);
     }
     await this.replayTransfers(session);
   }
@@ -367,6 +375,14 @@ export class StargateRelay {
       this.send(peer.socket, 'entryGatesChanged', randomUUID(), {});
   }
 
+  private broadcastMapChange(networkCode: string, metadataChanged = false): void {
+    for (const peer of this.sessions.values()) {
+      if (peer.networkCode === networkCode && peer.gateMetadata && peer.travelEnabled) {
+        this.send(peer.socket, 'entryGatesChanged', randomUUID(), metadataChanged ? { metadataChanged: true } : {});
+      }
+    }
+  }
+
   private async setEntryGate(session: Session, msg: Message): Promise<void> {
     const { serverId, networkCode } = session;
     const previous = this.entryWrites.get(serverId) ?? Promise.resolve();
@@ -386,13 +402,31 @@ export class StargateRelay {
   }
 
   private async getEntryGates(session: Session, msg: Message): Promise<void> {
-    const servers = await this.servers.find({ networkCode: session.networkCode, entryGateId: { $exists: true } })
-      .project({ _id: 0, serverId: 1, entryGateId: 1 }).toArray();
+    const extended = session.gateMetadata && session.travelEnabled;
+    const servers = await this.servers.find({ networkCode: session.networkCode,
+      ...(extended ? {} : { entryGateId: { $exists: true } }) })
+      .project<MapWorld>({ _id: 0, serverId: 1, entryGateId: 1, name: 1, travelEnabled: 1 }).toArray();
+    const owners = new Map(servers.map(server => [server.serverId, server]));
     const gates = await this.gates.find({ networkCode: session.networkCode,
-      gateId: { $in: servers.map(server => server.entryGateId) } }).toArray();
-    const owned = gates.filter(gate => servers.some(server => server.serverId === gate.serverId && server.entryGateId === gate.gateId));
-    this.send(session.socket, 'entryGates', msg.requestId, { gates: owned.map(gate => ({ gateId: gate.gateId,
-      address: gate.address ?? gate.gateId, localAddress: gate.localAddress ?? null, alias: gate.alias ?? '' })) });
+      gateId: { $in: servers.flatMap(server => server.entryGateId ? [server.entryGateId] : []) } }).toArray();
+    const owned = gates.filter(gate => owners.get(gate.serverId)?.entryGateId === gate.gateId);
+    const worlds = servers.filter(server => server.travelEnabled).map(({ serverId, name }) => {
+      const peer = this.sessions.get(serverId);
+      return { serverId, name, online: !!peer && peer.travelEnabled && peer.networkCode === session.networkCode
+        && peer.socket.readyState === WebSocket.OPEN };
+    });
+    this.send(session.socket, 'entryGates', msg.requestId, {
+      ...(extended ? { worlds } : {}),
+      gates: owned.map(gate => ({ gateId: gate.gateId, address: gate.address ?? gate.gateId,
+        localAddress: gate.localAddress ?? null, alias: gate.alias ?? '',
+        ...(extended ? this.mapFields(gate, owners.get(gate.serverId)) : {}) }))
+    });
+  }
+
+  private mapFields(gate: GateRecord, owner: MapWorld | undefined) {
+    if (!owner?.travelEnabled) return {};
+    const { sectorX, sectorZ, region, biome, serverId } = gate;
+    return { serverId, entry: owner.entryGateId === gate.gateId, sectorX, sectorZ, region, biome };
   }
 
   private async updateServerPassword(session: Session, msg: Message): Promise<void> {
@@ -477,6 +511,7 @@ export class StargateRelay {
 
   private async registerGate(session: Session, msg: Message): Promise<void> {
     const requested = msg.payload.gateId;
+    const metadata = gateMetadata(msg.payload);
     if (requested !== undefined && (typeof requested !== 'string' || !/^LOCAL[0-9A-F]{11}$/.test(requested))) {
       throw new Error('invalid_gate_address');
     }
@@ -502,6 +537,7 @@ export class StargateRelay {
           }
           if (!address) throw new Error('gate_address_exhausted');
         }
+        await this.updateGateMetadata(session, existing, metadata);
         this.send(session.socket, 'gateRegistered', msg.requestId, { gateId: requested, address });
         return;
       }
@@ -512,7 +548,7 @@ export class StargateRelay {
       if (await this.gates.findOne({ networkCode: session.networkCode,
         $or: [{ gateId: address }, { address }] })) continue;
       try {
-        await this.gates.insertOne({ gateId, address, localAddress: typeof requested === 'string' ? requested : undefined,
+        await this.gates.insertOne({ ...metadata, gateId, address, localAddress: typeof requested === 'string' ? requested : undefined,
           serverId: session.serverId, networkCode: session.networkCode, createdAt: new Date() });
         this.send(session.socket, 'gateRegistered', msg.requestId, { gateId, address });
         return;
@@ -521,6 +557,23 @@ export class StargateRelay {
       }
     }
     throw new Error('gate_address_exhausted');
+  }
+
+  private async setGateMetadata(session: Session, msg: Message): Promise<void> {
+    const gateId = stringValue(msg.payload.gateId, 80);
+    const gate = await this.gates.findOne({ gateId, serverId: session.serverId, networkCode: session.networkCode });
+    if (!gate) throw new Error('gate_not_owned_or_missing');
+    await this.updateGateMetadata(session, gate, gateMetadata(msg.payload));
+    this.send(session.socket, 'gateMetadataSet', msg.requestId, { gateId });
+  }
+
+  private async updateGateMetadata(session: Session, gate: GateRecord, metadata: GateMetadata): Promise<void> {
+    const fields = Object.keys(metadata) as (keyof GateMetadata)[];
+    if (!fields.some(key => metadata[key] !== gate[key])) return;
+    const result = await this.gates.updateOne({ gateId: gate.gateId, serverId: session.serverId,
+      networkCode: session.networkCode }, { $set: metadata });
+    if (!result.matchedCount) throw new Error('gate_not_owned_or_missing');
+    if (session.travelEnabled) this.broadcastMapChange(session.networkCode, true);
   }
 
   private async setGateLocalAddress(session: Session, msg: Message): Promise<void> {
@@ -586,14 +639,23 @@ export class StargateRelay {
       gateId: { $in: rows.map(row => row.gateId) } }).project({ _id: 0, gateId: 1 }).toArray()).map(row => row.gateId));
     const stale = rows.filter(row => !existing.has(row.gateId)).map(row => row.gateId);
     if (stale.length) await this.addressBooks.deleteMany({ networkCode: session.networkCode, uid, gateId: { $in: stale } });
+    const extended = session.gateMetadata && session.travelEnabled;
     const details = await this.gates.find({ networkCode: session.networkCode,
       gateId: { $in: rows.map(row => row.gateId).filter(id => existing.has(id)) } })
-      .project({ _id: 0, gateId: 1, address: 1, localAddress: 1, alias: 1 }).toArray();
+      .project<GateRecord>({ _id: 0, gateId: 1, address: 1, localAddress: 1, alias: 1,
+        ...(extended ? { serverId: 1, sectorX: 1, sectorZ: 1, region: 1, biome: 1 } : {}) }).toArray();
+    const owners = new Map<string, MapWorld>();
+    if (extended && details.length) {
+      const servers = await this.servers.find({ networkCode: session.networkCode, travelEnabled: true,
+        serverId: { $in: [...new Set(details.map(gate => gate.serverId))] } })
+        .project<MapWorld>({ _id: 0, serverId: 1, travelEnabled: 1, entryGateId: 1 }).toArray();
+      for (const server of servers) owners.set(server.serverId, server);
+    }
     this.send(session.socket, 'addressBook', msg.requestId, { uid,
       gates: rows.map(row => row.gateId).filter(id => existing.has(id)),
       details: details.map(gate => ({ gateId: gate.gateId, address: gate.address ?? gate.gateId,
         localAddress: gate.localAddress ?? (gate.gateId.startsWith('LOCAL') ? gate.gateId : null),
-        alias: gate.alias ?? '' })) });
+        alias: gate.alias ?? '', ...this.mapFields(gate, owners.get(gate.serverId)) })) });
   }
 
   private async addressList(session: Session, msg: Message): Promise<void> {

@@ -8,6 +8,32 @@ export const TRANSFER_WINDOW_MS = 60_000;
 
 export type Message = { v: number; type: string; requestId: string; networkCode?: string; payload: Record<string, unknown> };
 export type WorldProfile = { [key: string]: string };
+export type GateMetadata = { sectorX?: number; sectorZ?: number; region?: string; biome?: string };
+
+function sectorCoordinate(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= -2147483648 && value <= 2147483647;
+}
+
+export function gateMetadata(payload: Record<string, unknown>): GateMetadata {
+  const { sectorX, sectorZ, region, biome } = payload;
+  const result: GateMetadata = {};
+  if (sectorX != null || sectorZ != null) {
+    if (!sectorCoordinate(sectorX) || !sectorCoordinate(sectorZ)) {
+      throw new Error('invalid_gate_sector');
+    }
+    result.sectorX = sectorX;
+    result.sectorZ = sectorZ;
+  }
+  for (const [key, value] of [['region', region], ['biome', biome]] as const) {
+    if (value == null || value === '') continue;
+    if (typeof value !== 'string' || !/^[\p{L}\p{N}_ -]{1,64}$/u.test(value) || !value.trim()) {
+      throw new Error('invalid_gate_metadata');
+    }
+    result[key] = value.trim();
+  }
+  return result;
+}
+
 export const WORLD_KEYS = [
   'World_GameMode', 'World_OreAmount', 'Settings_BlueprintsRequireResources',
   'Settings_GameMode', 'Settings_OreSmeltingDurationFactor'
