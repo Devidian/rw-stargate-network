@@ -263,6 +263,10 @@ async function checkMapRegistry(db) {
   assert.deepEqual((await legacy.request('getEntryGates', {})).payload, {
     gates: [{ gateId, address: registration.payload.address, localAddress: gateId, alias: '' }]
   });
+  legacy.socket.terminate();
+  await viewer.wait(msg => msg.type === 'entryGatesChanged');
+  const remaining = await viewer.request('getEntryGates', {});
+  assert.deepEqual(remaining.payload.worlds.map(w => w.serverId).sort(), ['map-owner', 'map-viewer']);
   owner.socket.terminate();
   await viewer.wait(msg => msg.type === 'entryGatesChanged');
   const disconnected = await viewer.request('getEntryGates', {});

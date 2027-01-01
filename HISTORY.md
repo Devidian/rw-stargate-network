@@ -1,5 +1,9 @@
 # History
 
+## 0.7.2 — 2027-01-01
+
+- Hide offline worlds without registered gates in the DHD. Keep online worlds visible and preserve offline destinations with gates in the same network. This filter never deletes registrations or addresses.
+
 ## 0.7.1 — 2027-01-01
 
 - Update the MongoDB driver and WebSocket library to address security advisories.

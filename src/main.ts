@@ -410,11 +410,14 @@ export class StargateRelay {
     const gates = await this.gates.find({ networkCode: session.networkCode,
       gateId: { $in: servers.flatMap(server => server.entryGateId ? [server.entryGateId] : []) } }).toArray();
     const owned = gates.filter(gate => owners.get(gate.serverId)?.entryGateId === gate.gateId);
+    const gateOwners = new Set(extended
+      ? await this.gates.distinct('serverId', { networkCode: session.networkCode })
+      : []);
     const worlds = servers.filter(server => server.travelEnabled).map(({ serverId, name }) => {
       const peer = this.sessions.get(serverId);
       return { serverId, name, online: !!peer && peer.travelEnabled && peer.networkCode === session.networkCode
         && peer.socket.readyState === WebSocket.OPEN };
-    });
+    }).filter(world => world.online || gateOwners.has(world.serverId));
     this.send(session.socket, 'entryGates', msg.requestId, {
       ...(extended ? { worlds } : {}),
       gates: owned.map(gate => ({ gateId: gate.gateId, address: gate.address ?? gate.gateId,
